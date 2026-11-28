@@ -13,13 +13,24 @@ const DEFAULT_SETTINGS = {
 };
 
 const MAX_EMBED_DEPTH = 5;
+const MAX_DICE_COUNT = 100;
+const MAX_DIE_SIDES = 10000;
 
 // ─── Randomness ──────────────────────────────────────────────────────────────
 
+// Central check for every die that gets rolled.
+function isValidDie(count, sides) {
+  return Number.isSafeInteger(count) && Number.isSafeInteger(sides)
+    && count >= 1 && count <= MAX_DICE_COUNT
+    && sides >= 1 && sides <= MAX_DIE_SIDES;
+}
+
 function randInt(min, max) {
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return min;
   const span = max - min + 1;
   if (span <= 1) return min;
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+  // 32-bit rejection sampling only works for spans up to 2^32.
+  if (span <= 0x100000000 && typeof crypto !== 'undefined' && crypto.getRandomValues) {
     // Rejection sampling keeps the distribution uniform.
     const limit = Math.floor(0x100000000 / span) * span;
     const buf = new Uint32Array(1);
@@ -99,30 +110,79 @@ function isTableLine(line) {
 
 // ─── Dice ────────────────────────────────────────────────────────────────────
 
-// Parses a dice header such as "d20 Roll", "D100", "2d6", "d12 + d8" or
-// "d100 + [Lifestyle Modifier]". Returns a list of terms, or null when the
-// header does not start with a die.
+// One die term: "d20", "2d6", "4d6kh3", "4d6dl1". Keep/drop: kh, kl, dh, dl,
+// and k (= kh).
+const DIE_TERM = /^\s*(\d*)\s*d\s*(\d+)(?:(kh|kl|dh|dl|k)(\d+))?(?![\w]|\.\d)/i;
+const CONSTANT_TERM = /^\s*(\d+)(?![\w]|\.\d)/;
+
+function makeDieTerm(sign, m) {
+  const count = parseInt(m[1] || '1', 10);
+  const sides = parseInt(m[2], 10);
+  const term = { sign, count, sides };
+  if (m[3]) {
+    const n = parseInt(m[4], 10);
+    const mode = m[3].toLowerCase();
+    // Normalise everything to "keep n highest" or "keep n lowest".
+    if (mode === 'k' || mode === 'kh') term.keep = { n, highest: true };
+    else if (mode === 'kl') term.keep = { n, highest: false };
+    else if (mode === 'dl') term.keep = { n: count - n, highest: true };
+    else term.keep = { n: count - n, highest: false };
+    term.keepLabel = `${mode}${n}`;
+  }
+  return term;
+}
+
+function isValidTerm(tm) {
+  if (tm.constant !== undefined) return Number.isSafeInteger(tm.constant);
+  if (!isValidDie(tm.count, tm.sides)) return false;
+  return !tm.keep || (Number.isSafeInteger(tm.keep.n) && tm.keep.n >= 1 && tm.keep.n <= tm.count);
+}
+
+// Parses a dice header such as "d20 Roll", "D100", "2d6", "d12 + d8",
+// "4d6kh3" or "d100 + [Lifestyle Modifier]".
+// Returns null when the header does not start with a die, { invalid } when it
+// does but cannot be rolled safely, otherwise { terms, ignored } where ignored
+// is any unsupported modifier that was left out ("+ STR", "* 2").
 function parseDiceHeader(text) {
   const t = cleanText(text).replace(/[−–]/g, '-');
-  const first = t.match(/^\s*(\d*)\s*d\s*(\d+)\b/i);
-  if (!first) return null;
-  const terms = [{ sign: 1, count: parseInt(first[1] || '1', 10), sides: parseInt(first[2], 10) }];
+  if (!/^\s*\d*\s*d\s*\d/i.test(t)) return null;
+  const first = t.match(DIE_TERM);
+  if (!first) return { invalid: `"${t}" is not a supported die` };
+  const terms = [makeDieTerm(1, first)];
   let rest = t.slice(first[0].length);
-  const termRe = /^\s*([+-])\s*(?:(\d*)\s*d\s*(\d+)\b|(\d+)\b)/i;
-  let m;
-  while ((m = rest.match(termRe))) {
-    const sign = m[1] === '-' ? -1 : 1;
-    if (m[3]) terms.push({ sign, count: parseInt(m[2] || '1', 10), sides: parseInt(m[3], 10) });
-    else terms.push({ sign, constant: parseInt(m[4], 10) });
-    rest = rest.slice(m[0].length);
+  for (;;) {
+    const op = rest.match(/^\s*([+-])/);
+    if (!op) break;
+    const after = rest.slice(op[0].length);
+    const sign = op[1] === '-' ? -1 : 1;
+    const die = after.match(DIE_TERM);
+    if (die) { terms.push(makeDieTerm(sign, die)); rest = after.slice(die[0].length); continue; }
+    const c = after.match(CONSTANT_TERM);
+    if (c) { terms.push({ sign, constant: parseInt(c[1], 10) }); rest = after.slice(c[0].length); continue; }
+    break;
   }
-  if (terms.some(tm => tm.sides !== undefined && (tm.sides < 1 || tm.count < 1 || tm.count > 100))) return null;
-  return terms;
+  const bad = terms.find(tm => !isValidTerm(tm));
+  if (bad) {
+    return { invalid: `${termsLabel([bad])} can't be rolled (up to ${MAX_DICE_COUNT} dice with up to ${MAX_DIE_SIDES} sides)` };
+  }
+  // Text after the dice is fine when it is a description ("d20 Roll"); an
+  // operator means a modifier this parser does not understand.
+  const tail = rest.trim();
+  const looksLikeModifier =
+    /^[*×\/÷]\s*[\d\[(]/.test(tail) ||             // "* 2", "/ 2" (not a footnote "*")
+    /^x\s*\d/i.test(tail) ||                       // "x 10"
+    /^\.\d/.test(tail) ||                          // "d20 + 1.5" leaves ".5"
+    /^[+-]\s*[\d\[({<]/.test(tail) ||              // "+ 1.5", "+ [Lifestyle Modifier]"
+    /^[+-]\s*[A-Z]{2,4}\b/.test(tail) ||           // "+ STR", "+ PB"
+    /^[+-]\s*\w*(mod|bonus|level|prof)/i.test(tail); // "+ modifier", "+ level"
+  return { terms, ignored: looksLikeModifier ? tail : '' };
 }
 
 function termsLabel(terms) {
   return terms.map((tm, i) => {
-    const body = tm.constant !== undefined ? String(tm.constant) : `${tm.count > 1 ? tm.count : ''}d${tm.sides}`;
+    const body = tm.constant !== undefined
+      ? String(tm.constant)
+      : `${tm.count > 1 ? tm.count : ''}d${tm.sides}${tm.keepLabel || ''}`;
     if (i === 0) return tm.sign < 0 ? `-${body}` : body;
     return `${tm.sign < 0 ? '-' : '+'} ${body}`;
   }).join(' ');
@@ -132,18 +192,33 @@ function rollTerms(terms) {
   let total = 0;
   const parts = [];
   for (const tm of terms) {
+    let value;
+    let shown;
     if (tm.constant !== undefined) {
-      total += tm.sign * tm.constant;
-      parts.push(String(tm.constant));
-      continue;
+      value = tm.constant;
+      shown = String(tm.constant);
+    } else {
+      const rolls = [];
+      for (let i = 0; i < tm.count; i++) rolls.push(randInt(1, tm.sides));
+      let kept = rolls;
+      let dropped = [];
+      if (tm.keep) {
+        const order = rolls.map((v, i) => ({ v, i })).sort((a, b) => tm.keep.highest ? b.v - a.v : a.v - b.v);
+        const keepIdx = new Set(order.slice(0, tm.keep.n).map(o => o.i));
+        kept = rolls.filter((_, i) => keepIdx.has(i));
+        dropped = rolls.filter((_, i) => !keepIdx.has(i));
+      }
+      value = kept.reduce((a, b) => a + b, 0);
+      if (dropped.length) shown = `[${kept.join(', ')}; dropped ${dropped.join(', ')}]`;
+      else shown = rolls.length > 1 ? `[${rolls.join(', ')}]` : String(value);
     }
-    const rolls = [];
-    for (let i = 0; i < tm.count; i++) rolls.push(randInt(1, tm.sides));
-    const sum = rolls.reduce((a, b) => a + b, 0);
-    total += tm.sign * sum;
-    parts.push(rolls.length > 1 ? `[${rolls.join(', ')}]` : String(sum));
+    total += tm.sign * value;
+    parts.push({ sign: tm.sign, shown });
   }
-  const breakdown = parts.length > 1 || terms[0].count > 1 ? parts.join(' + ') : '';
+  const showBreakdown = parts.length > 1 || terms.some(tm => tm.count > 1);
+  const breakdown = showBreakdown
+    ? parts.map((p, i) => (i === 0 ? (p.sign < 0 ? '-' : '') : (p.sign < 0 ? ' - ' : ' + ')) + p.shown).join('')
+    : '';
   return { total, breakdown };
 }
 
@@ -152,7 +227,7 @@ function rollInlineDice(text) {
   return text.replace(/\b(\d*)d(\d+)(?:\s*([+\-−])\s*(\d+)(?![\dd]))?(?![\w])/gi, (m, n, sides, op, k) => {
     const count = parseInt(n || '1', 10);
     const s = parseInt(sides, 10);
-    if (count < 1 || count > 100 || s < 2 || s > 1000) return m;
+    if (s < 2 || !isValidDie(count, s)) return m;
     let total = 0;
     for (let i = 0; i < count; i++) total += randInt(1, s);
     if (op) total += (op === '+' ? 1 : -1) * parseInt(k, 10);
@@ -218,11 +293,17 @@ function rollSubTables(text) {
       rest = after;
       continue;
     }
-    const count = Math.min(parseInt(m[1] || '1', 10), 100);
+    const count = parseInt(m[1] || '1', 10);
     let sides = parseInt(m[2], 10);
     // A list longer than its die ("roll d6" with 8 options) uses the list size.
     const listMax = Math.max(...list.items.map(i => i.hi));
     if (count === 1 && listMax > sides) sides = listMax;
+    if (!isValidDie(count, sides)) {
+      // Not safely rollable: leave this part of the text as written.
+      out += rest.slice(0, m.index + m[0].length);
+      rest = after;
+      continue;
+    }
     const terms = [{ sign: 1, count, sides }];
     const r = rollTerms(terms);
     const pick = lookup(list.items, r.total);
@@ -240,21 +321,23 @@ function parseNumber(s) {
   return parseInt(s, 10);
 }
 
-// Parses a roll cell: "7", "01–20", "96-00", "19+", "3 or lower".
+// Parses a roll cell: "7", "01–20", "96-00", "19+", "3 or lower", and
+// negative values for dice with a negative modifier: "-1", "-2–0", "-3 to -1".
 function parseRange(text) {
   const t = cleanText(text).replace(/[–—−]/g, '-').replace(/\s+/g, ' ').trim();
+  const N = '(-?\\d+)';
   let m;
-  if ((m = t.match(/^(\d+)$/))) { const n = parseNumber(m[1]); return { lo: n, hi: n }; }
-  if ((m = t.match(/^(\d+) ?- ?(\d+)$/))) {
+  if ((m = t.match(new RegExp(`^${N}$`)))) { const n = parseNumber(m[1]); return { lo: n, hi: n }; }
+  if ((m = t.match(new RegExp(`^${N} ?(?:-|to) ?${N}$`, 'i')))) {
     const lo = parseNumber(m[1]);
     let hi = parseNumber(m[2]);
     if (hi < lo && /^0+$/.test(m[2])) hi = Math.pow(10, Math.max(2, m[2].length));
     return lo <= hi ? { lo, hi } : { lo: hi, hi: lo };
   }
-  if ((m = t.match(/^(\d+) ?(?:\+|or (?:more|higher|above|greater))$/i))) return { lo: parseNumber(m[1]), hi: Infinity };
-  if ((m = t.match(/^(\d+) ?(?:-|or (?:less|lower|below|fewer))$/i))) return { lo: -Infinity, hi: parseNumber(m[1]) };
-  if ((m = t.match(/^(?:≤|<=) ?(\d+)$/))) return { lo: -Infinity, hi: parseNumber(m[1]) };
-  if ((m = t.match(/^(?:≥|>=) ?(\d+)$/))) return { lo: parseNumber(m[1]), hi: Infinity };
+  if ((m = t.match(new RegExp(`^${N} ?(?:\\+|or (?:more|higher|above|greater))$`, 'i')))) return { lo: parseNumber(m[1]), hi: Infinity };
+  if ((m = t.match(new RegExp(`^${N} ?(?:-|or (?:less|lower|below|fewer))$`, 'i')))) return { lo: -Infinity, hi: parseNumber(m[1]) };
+  if ((m = t.match(new RegExp(`^(?:≤|<=) ?${N}$`)))) return { lo: -Infinity, hi: parseNumber(m[1]) };
+  if ((m = t.match(new RegExp(`^(?:≥|>=) ?${N}$`)))) return { lo: parseNumber(m[1]), hi: Infinity };
   return null;
 }
 
@@ -266,19 +349,55 @@ const GENERIC_ROLL_HEADERS = /^(roll|rolls|die|dice|result roll|#|no\.?|number|n
 function buildTables(header, rows, caption, settings) {
   const cleanHeader = header.map(cleanText);
   const diceCols = [];
+  const invalid = [];
   header.forEach((h, i) => {
-    const terms = parseDiceHeader(h);
-    if (terms) diceCols.push({ index: i, terms, label: termsLabel(terms) });
+    const parsed = parseDiceHeader(h);
+    if (!parsed) return;
+    if (parsed.invalid) { invalid.push(parsed.invalid); return; }
+    diceCols.push({ index: i, terms: parsed.terms, label: termsLabel(parsed.terms), ignored: parsed.ignored });
   });
 
-  // Nested tables: "d20 | Subject | d6 | Detail", where the d20 cell is left
-  // empty on the rows that continue the same subject group.
-  if (diceCols.length === 2 && diceCols[0].label !== diceCols[1].label) {
+  // A die that can't be rolled safely skips the table, with the reason shown.
+  if (invalid.length) {
+    return [{
+      name: caption || cleanHeader.filter(Boolean).join(' / ') || 'Table',
+      mode: 'skipped',
+      dieLabel: '',
+      reason: `Skipped: ${invalid.join('; ')}.`,
+      entries: []
+    }];
+  }
+
+  const tables = buildDiceTables(header, cleanHeader, rows, caption, settings, diceCols);
+  const ignored = diceCols.filter(d => d.ignored);
+  if (ignored.length) {
+    const warning = ignored.map(d => `"${d.ignored}" in the ${d.label} header is not supported and was left out of the roll.`).join(' ');
+    for (const t of tables) t.warning = warning;
+  }
+  return tables;
+}
+
+// True when every group's inner numbers restart, as in a nested table.
+function innerRangesRepeat(groups) {
+  for (let a = 0; a < groups.length; a++) {
+    for (let b = a + 1; b < groups.length; b++) {
+      if (groups[a].sub.some(x => groups[b].sub.some(y => x.lo <= y.hi && y.lo <= x.hi))) return true;
+    }
+  }
+  return false;
+}
+
+function buildDiceTables(header, cleanHeader, rows, caption, settings, diceCols) {
+  // Nested tables: "d20 | Subject | d6 | Detail", where the outer roll cell is
+  // empty on the rows that continue the same subject, and the inner numbers
+  // restart for every subject. Recognised by that structure, so it works
+  // whether the two dice are the same (d6 / d6) or not.
+  if (diceCols.length === 2) {
     const [outer, inner] = diceCols;
     const continues = rows.some(r => !cleanText(r[outer.index] || '') && cleanText(r[inner.index] || ''));
     if (continues) {
       const nested = makeNestedTable(caption, cleanHeader, rows, outer, inner);
-      if (nested) return [nested];
+      if (nested && innerRangesRepeat(nested.entries)) return [nested];
     }
   }
 
@@ -378,15 +497,19 @@ function buildTables(header, rows, caption, settings) {
 // Rows with an empty roll cell continue the row above (wrapped text):
 //   | 2 | Behind a huge pair of metal doors (d6): |
 //   |   | 1. brass; 2-3. bronze; 4. gold; 5-6. iron. |
-function mergeContinuationRows(rows, col, to) {
+// Every column in [from, to) except the roll column is merged, including
+// columns before the roll column ("| Encounter | d6 |").
+function mergeContinuationRows(rows, col, from = 0, to) {
   const out = [];
   for (const row of rows) {
     const end = to === undefined ? row.length : to;
+    const textCols = [];
+    for (let i = from; i < end; i++) if (i !== col) textCols.push(i);
     const rollCell = cleanText(row[col] || '');
-    const hasText = row.slice(col + 1, end).some(c => cleanText(c));
+    const hasText = textCols.some(i => cleanText(row[i] || ''));
     if (!rollCell && hasText && out.length) {
       const prev = out[out.length - 1];
-      for (let i = col + 1; i < end; i++) {
+      for (const i of textCols) {
         const add = (row[i] || '').trim();
         if (add) prev[i] = prev[i] ? `${prev[i]} ${add}` : add;
       }
@@ -399,7 +522,7 @@ function mergeContinuationRows(rows, col, to) {
 
 function segmentEntries(rows, from, to) {
   const entries = [];
-  for (const row of mergeContinuationRows(rows, from, to)) {
+  for (const row of mergeContinuationRows(rows, from, from, to)) {
     const range = parseRange(row[from] || '');
     const cells = row.slice(from + 1, to).map(cleanText);
     if (range && cells.some(Boolean)) entries.push({ lo: range.lo, hi: range.hi, cells });
@@ -482,16 +605,66 @@ function findCaption(lines, tableStart) {
 
 // Scans lines [start, end] for tables in document order. Embeds are expanded
 // in place through resolveEmbed(linktext) => Promise<table[]>.
-async function scanLines(lines, start, end, settings, resolveEmbed) {
+const FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/;
+const HEADING = /^#{1,6}\s+(.*?)\s*#*\s*$/;
+
+function quoteDepth(line) {
+  const m = line.match(/^(\s*>\s?)+/);
+  return m ? (m[0].match(/>/g) || []).length : 0;
+}
+
+// Removes %% comments %%, both inline and across lines. Code blocks are left
+// alone (%% has no meaning there), except admonition blocks, which hold
+// ordinary markdown.
+function stripComments(lines) {
+  const out = [];
+  let inComment = false;
+  let fence = null;
+  for (const raw of lines) {
+    if (!inComment) {
+      const f = stripQuote(raw).match(FENCE);
+      if (fence) {
+        if (f && f[1][0] === fence.ch && f[1].length >= fence.len && !f[2]) fence = null;
+        if (!fence || !fence.scan) { out.push(raw); continue; }
+      } else if (f) {
+        fence = { ch: f[1][0], len: f[1].length, scan: /^ad-/i.test(f[2]) };
+        out.push(raw);
+        continue;
+      }
+    }
+    let visible = '';
+    let pos = 0;
+    for (;;) {
+      const idx = raw.indexOf('%%', pos);
+      if (idx < 0) { if (!inComment) visible += raw.slice(pos); break; }
+      if (!inComment) visible += raw.slice(pos, idx);
+      inComment = !inComment;
+      pos = idx + 2;
+    }
+    out.push(visible);
+  }
+  return out;
+}
+
+// A table row continues the table: same callout depth, and not the start of
+// another block (heading, code fence). Like Obsidian, a text line with a pipe
+// directly under a table counts as a row.
+function continuesTable(line, depth) {
+  if (!isTableLine(line) || quoteDepth(line) !== depth) return false;
+  const s = stripQuote(line).trim();
+  return !HEADING.test(s) && !FENCE.test(s);
+}
+
+async function scanLines(rawLines, start, end, settings, resolveEmbed) {
+  const lines = stripComments(rawLines);
   const out = [];
   let fence = null;
-  let inComment = false;
   let lastHeading = null;
 
   for (let i = start; i <= end && i < lines.length; i++) {
     const line = stripQuote(lines[i]);
 
-    const f = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`]*)/);
+    const f = line.match(FENCE);
     if (f) {
       if (!fence) {
         // Admonition code blocks (```ad-note) hold ordinary markdown.
@@ -502,21 +675,15 @@ async function scanLines(lines, start, end, settings, resolveEmbed) {
     }
     if (fence && !fence.scan) continue;
 
-    const commentMarks = (line.match(/%%/g) || []).length;
-    if (inComment) {
-      if (commentMarks % 2 === 1) inComment = false;
-      continue;
-    }
-    if (commentMarks % 2 === 1) { inComment = true; continue; }
-
-    const h = line.match(/^#{1,6}\s+(.*?)\s*#*\s*$/);
+    const h = line.match(HEADING);
     if (h) { lastHeading = cleanText(h[1]); continue; }
 
     if (isTableLine(line) && i + 1 <= end && i + 1 < lines.length && isSeparatorRow(lines[i + 1]) && !isSeparatorRow(line)) {
+      const depth = quoteDepth(lines[i]);
       const header = splitRow(line);
       const rows = [];
       let j = i + 2;
-      while (j <= end && j < lines.length && isTableLine(lines[j])) {
+      while (j <= end && j < lines.length && continuesTable(lines[j], depth)) {
         rows.push(splitRow(lines[j]));
         j++;
       }
@@ -559,6 +726,10 @@ function rollTable(table, settings) {
   let entry = null;
   let nearest = false;
   let cells;
+
+  if (table.mode === 'skipped') {
+    return { total: '', breakdown: '', text: '', nearest: false, subRolls: [], skipped: true };
+  }
 
   if (table.mode === 'row') {
     total = randInt(1, table.entries.length);
@@ -662,7 +833,10 @@ class RollResultsModal extends Modal {
     });
     const copyAll = footer.createEl('button', { text: 'Copy all', cls: 'mod-cta' });
     copyAll.addEventListener('click', () => {
-      const text = this.tables.map((t, i) => this.formatCopy(t, this.results[i], this.plugin.settings.copyIncludeNames)).join('\n');
+      const text = this.tables
+        .map((t, i) => (this.results[i].skipped ? null : this.formatCopy(t, this.results[i], this.plugin.settings.copyIncludeNames)))
+        .filter(line => line !== null)
+        .join('\n');
       this.copy(text, 'All results copied');
     });
   }
@@ -677,6 +851,11 @@ class RollResultsModal extends Modal {
     title.createSpan({ cls: 'auto-roller-item-name', text: t.name });
     if (t.sourcePath && t.sourcePath !== this.file.path) {
       title.createSpan({ cls: 'auto-roller-item-source', text: t.sourceName });
+    }
+
+    if (r.skipped) {
+      item.createDiv({ cls: 'auto-roller-warning', text: t.reason });
+      return;
     }
 
     const roll = head.createSpan({ cls: 'auto-roller-roll', text: `${t.dieLabel}: ${r.total}` });
@@ -703,6 +882,7 @@ class RollResultsModal extends Modal {
     copy.addEventListener('click', () => this.copy(this.formatCopy(t, r, false), 'Result copied'));
 
     item.createDiv({ cls: 'auto-roller-result', text: r.text });
+    if (t.warning) item.createDiv({ cls: 'auto-roller-warning', text: t.warning });
   }
 
   formatCopy(t, r, includeName) {
@@ -845,60 +1025,85 @@ class AutoRollerPlugin extends Plugin {
   }
 
   // Collects every table on the page (and in embedded notes) in reading order.
-  async collectTables(file, subpath = '', depth = 0, visited = new Set()) {
+  // `ancestors` holds the embeds on the current path only, so a note embedded
+  // twice is rolled twice, while an embed that includes itself is stopped.
+  async collectTables(file, subpath = '', depth = 0, ancestors = new Set()) {
     const key = `${file.path}#${subpath}`;
-    if (visited.has(key) || depth > MAX_EMBED_DEPTH) return [];
-    visited.add(key);
+    if (ancestors.has(key) || depth > MAX_EMBED_DEPTH) return [];
+    const path = new Set(ancestors).add(key);
 
     const text = await this.app.vault.cachedRead(file);
     const lines = text.split(/\r?\n/);
     const cache = this.app.metadataCache.getFileCache(file) || {};
-    const [start, end] = this.sectionRange(lines, cache, subpath);
-    if (start > end) return [];
+    const range = sectionRange(lines, cache, subpath);
+    // An embed of a heading or block that doesn't exist shows nothing in
+    // Obsidian, so it rolls nothing here either.
+    if (!range || range[0] > range[1]) return [];
 
     const resolveEmbed = async (linktext) => {
       const target = linktext.split('|')[0];
-      const { path, subpath: sub } = parseLinktext(target);
-      const dest = path ? this.app.metadataCache.getFirstLinkpathDest(path, file.path) : file;
+      const { path: linkPath, subpath: sub } = parseLinktext(target);
+      const dest = linkPath ? this.app.metadataCache.getFirstLinkpathDest(linkPath, file.path) : file;
       if (!dest || dest.extension !== 'md') return [];
-      return this.collectTables(dest, sub || '', depth + 1, visited);
+      return this.collectTables(dest, sub || '', depth + 1, path);
     };
 
-    const tables = await scanLines(lines, start, end, this.settings, resolveEmbed);
+    const tables = await scanLines(lines, range[0], range[1], this.settings, resolveEmbed);
     for (const t of tables) {
       if (!t.sourcePath) { t.sourcePath = file.path; t.sourceName = file.basename; }
     }
     return tables;
   }
+}
 
-  // Line range for a whole note, a #heading section or a #^block.
-  sectionRange(lines, cache, subpath) {
-    const fmEnd = cache.frontmatterPosition ? cache.frontmatterPosition.end.line + 1 : 0;
-    const whole = [fmEnd, lines.length - 1];
-    if (!subpath) return whole;
+// Loose heading match, close to how Obsidian resolves [[Note#Heading]].
+function normalizeHeading(s) {
+  return s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
 
-    if (subpath.startsWith('#^')) {
-      const id = subpath.slice(2).toLowerCase();
-      const block = cache.blocks && cache.blocks[id];
-      if (!block) return whole;
-      let start = block.position.start.line;
-      const end = block.position.end.line;
-      // A block id under a table may only cover its own line: include the table.
-      while (start > 0 && isTableLine(lines[start - 1])) start--;
-      return [start, end];
-    }
+// Line range for a whole note, a #heading section (also #Parent#Child) or a
+// #^block. Returns null when the heading or block does not exist.
+function sectionRange(lines, cache, subpath) {
+  const fmEnd = cache.frontmatterPosition ? cache.frontmatterPosition.end.line + 1 : 0;
+  if (!subpath || subpath === '#') return [fmEnd, lines.length - 1];
 
-    const name = subpath.replace(/^#/, '').split('#').pop().trim().toLowerCase();
-    const headings = cache.headings || [];
-    const idx = headings.findIndex(h => h.heading.trim().toLowerCase() === name);
-    if (idx < 0) return whole;
-    const h = headings[idx];
-    let end = lines.length - 1;
-    for (let k = idx + 1; k < headings.length; k++) {
-      if (headings[k].level <= h.level) { end = headings[k].position.start.line - 1; break; }
-    }
-    return [h.position.start.line, end];
+  if (subpath.startsWith('#^')) {
+    const id = subpath.slice(2).toLowerCase();
+    const block = cache.blocks && cache.blocks[id];
+    if (!block) return null;
+    let start = block.position.start.line;
+    const end = block.position.end.line;
+    // A block id under a table may only cover its own line: include the table.
+    while (start > 0 && isTableLine(lines[start - 1])) start--;
+    return [start, end];
   }
+
+  const headings = cache.headings || [];
+  const sectionEnd = (k) => {
+    for (let x = k + 1; x < headings.length; x++) {
+      if (headings[x].level <= headings[k].level) return x;
+    }
+    return headings.length;
+  };
+  // Walk the path: each heading is searched inside the previous one's section.
+  let lo = 0;
+  let hi = headings.length;
+  let found = -1;
+  for (const part of subpath.split('#').filter(Boolean)) {
+    const name = normalizeHeading(part);
+    let k = -1;
+    for (let x = lo; x < hi; x++) {
+      if (normalizeHeading(headings[x].heading) === name) { k = x; break; }
+    }
+    if (k < 0) return null;
+    found = k;
+    lo = k + 1;
+    hi = sectionEnd(k);
+  }
+  if (found < 0) return null;
+  const next = sectionEnd(found);
+  const end = next < headings.length ? headings[next].position.start.line - 1 : lines.length - 1;
+  return [headings[found].position.start.line, end];
 }
 
 // ─── Settings ────────────────────────────────────────────────────────────────
@@ -980,4 +1185,4 @@ class AutoRollerSettingTab extends PluginSettingTab {
 
 module.exports = AutoRollerPlugin;
 module.exports.default = AutoRollerPlugin;
-module.exports.__internals = { scanLines, buildTables, parseDiceHeader, parseRange, rollTable, rollInlineDice, cleanText, splitRow };
+module.exports.__internals = { scanLines, buildTables, parseDiceHeader, parseRange, rollTable, rollTerms, rollInlineDice, rollSubTables, randInt, cleanText, splitRow, stripComments, sectionRange };

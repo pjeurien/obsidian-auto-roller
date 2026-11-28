@@ -34,16 +34,21 @@ The die is read from the header of the roll column:
 | `d20`, `d20 Roll`  | 1d20             |
 | `D100`             | 1d100            |
 | `2d6`, `d12 + d8`  | the sum          |
-| `1d6 + 2`          | with a modifier  |
+| `1d6 + 2`, `d20 - 1` | with a modifier |
+| `4d6kh3`, `4d6dl1` | keep or drop dice (`kh`, `kl`, `dh`, `dl`) |
 
-Roll cells can be single numbers (`7`), ranges (`01–20`, `96-00`) or open-ended (`19+`, `3 or lower`). `00` counts as 100.
+Up to 100 dice with up to 10,000 sides can be rolled. A table with a larger die is skipped and the popup says why.
+
+Modifiers the roller can't work out, such as `+ STR`, `* 2` or `+ [Lifestyle Modifier]`, are left out of the roll, and the popup shows a warning under the result. Descriptive text such as `d20 Roll` is fine.
+
+Roll cells can be single numbers (`7`), ranges (`01–20`, `96-00`), open-ended (`19+`, `3 or lower`) or negative (`-1`, `-2–0`, `-3 to -1`). `00` counts as 100.
 
 - **Split tables**: `| d20 | Item | d20 | Item |` with numbers that continue (1–10, then 11–20) is read as one table.
 - **Combined columns**: `| d20 | First Word | d20 | Second Word |` with numbers that repeat (1–20 twice) rolls each column and joins the results, for example "Red Peach".
-- **Nested tables**: `| d20 | Subject | d6 | Detail |`, where the d20 cell is empty on the rows that continue a subject, rolls the d20 and then the d6 within that subject.
+- **Nested tables**: `| d20 | Subject | d6 | Detail |`, where the first roll cell is empty on the rows that continue a subject and the second column starts again for each subject, rolls the first die and then the second within that subject. This also works when both dice are the same.
 - **Tables without a die**: a numbered first column (`1`, `2`, `3` …) is used as the die. Otherwise a random row is picked. You can turn this off.
-- **Embeds**: tables in embedded notes, headings and blocks (`![[Encounters#^forest]]`) are rolled where they appear.
-- Tables inside callouts and admonition blocks are found. Tables in other code blocks and `%% comments %%` are skipped.
+- **Embeds**: tables in embedded notes, headings and blocks (`![[Encounters#^forest]]`, `![[Loot#Dungeon#Gems]]`) are rolled where they appear. A note embedded twice is rolled twice. An embed of a heading or block that doesn't exist rolls nothing, just as Obsidian shows nothing for it.
+- Tables inside callouts and admonition blocks are found. Tables in other code blocks and inside `%% comments %%` (on one line or several) are skipped.
 - **Sub-tables in a result**: `Behind metal doors (d6): 1. brass; 2-3. bronze; 4. gold; 5-6. iron.` is rolled too and becomes `Behind metal doors: bronze.`, with the extra roll shown next to the main one. `(roll d6)` and `(1d6)` work as well. If the list has more options than the die (a d6 with 8 options), the list size is used.
 - **Wrapped rows**: a row with an empty roll cell continues the row above, so a sub-table list on the next row is still part of its entry.
 - Dice written in a result are rolled as well: `2d6 goblins` becomes `2d6 (8) goblins`.

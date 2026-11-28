@@ -114,6 +114,12 @@
   line-height: var(--line-height-normal);
 }
 
+.auto-roller-warning {
+  margin-top: var(--size-4-1);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-warning);
+}
+
 .auto-roller-footer {
   display: flex;
   justify-content: flex-end;
