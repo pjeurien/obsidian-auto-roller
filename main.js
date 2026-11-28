@@ -13,6 +13,9 @@ const DEFAULT_SETTINGS = {
 };
 
 const MAX_EMBED_DEPTH = 5;
+// Embeds followed per roll, across the whole page. Stops a page whose notes
+// each embed the next one many times from growing exponentially.
+const MAX_EMBEDS_PER_ROLL = 100;
 const MAX_DICE_COUNT = 100;
 const MAX_DIE_SIDES = 10000;
 
@@ -138,44 +141,85 @@ function isValidTerm(tm) {
   return !tm.keep || (Number.isSafeInteger(tm.keep.n) && tm.keep.n >= 1 && tm.keep.n <= tm.count);
 }
 
+// Lowest and highest total an expression can produce.
+function expressionBounds(terms) {
+  let min = 0;
+  let max = 0;
+  for (const tm of terms) {
+    let lo;
+    let hi;
+    if (tm.constant !== undefined) {
+      lo = hi = tm.constant;
+    } else {
+      const n = tm.keep ? tm.keep.n : tm.count;
+      lo = n;
+      hi = n * tm.sides;
+    }
+    if (tm.sign < 0) { min -= hi; max -= lo; } else { min += lo; max += hi; }
+  }
+  return { min, max };
+}
+
+// The one dice engine, shared by table headers and dice inside results.
+// Parses an expression at the start of `text`: "d20", "2d6 + 3", "d12 + d8",
+// "4d6kh3 - 1". Returns null when the text does not start with a die,
+// otherwise { terms, consumed, rest, error } where `consumed` is the length of
+// the expression and `error` explains why it can't be rolled safely.
+function parseDiceExpression(text) {
+  const t = text.replace(/−/g, '-');
+  if (!/^\s*\d*\s*d\s*\d/i.test(t)) return null;
+  const first = t.match(DIE_TERM);
+  if (!first) return { terms: [], consumed: 0, rest: t, error: `"${t.trim()}" is not a supported die` };
+  const terms = [makeDieTerm(1, first)];
+  let pos = first[0].length;
+  for (;;) {
+    const rest = t.slice(pos);
+    // An en dash counts as minus only before a number ("d20 – 1"), so a
+    // description like "d6 – Result" is left alone.
+    const op = rest.match(/^\s*([+-]|–(?=\s*\d))/);
+    if (!op) break;
+    const after = rest.slice(op[0].length);
+    const sign = op[1] === '+' ? 1 : -1;
+    const die = after.match(DIE_TERM);
+    if (die) { terms.push(makeDieTerm(sign, die)); pos += op[0].length + die[0].length; continue; }
+    const c = after.match(CONSTANT_TERM);
+    if (c) { terms.push({ sign, constant: parseInt(c[1], 10) }); pos += op[0].length + c[0].length; continue; }
+    break;
+  }
+  const result = { terms, consumed: pos, rest: t.slice(pos), error: '' };
+  const bad = terms.find(tm => !isValidTerm(tm));
+  if (bad) {
+    result.error = `${termsLabel([bad])} can't be rolled (up to ${MAX_DICE_COUNT} dice with up to ${MAX_DIE_SIDES} sides)`;
+    return result;
+  }
+  const { min, max } = expressionBounds(terms);
+  if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max)) {
+    result.error = `${termsLabel(terms)} can produce numbers too large to roll`;
+  }
+  return result;
+}
+
 // Parses a dice header such as "d20 Roll", "D100", "2d6", "d12 + d8",
 // "4d6kh3" or "d100 + [Lifestyle Modifier]".
 // Returns null when the header does not start with a die, { invalid } when it
 // does but cannot be rolled safely, otherwise { terms, ignored } where ignored
-// is any unsupported modifier that was left out ("+ STR", "* 2").
+// is any unsupported part of the expression that was left out ("+ STR").
 function parseDiceHeader(text) {
-  const t = cleanText(text).replace(/[−–]/g, '-');
-  if (!/^\s*\d*\s*d\s*\d/i.test(t)) return null;
-  const first = t.match(DIE_TERM);
-  if (!first) return { invalid: `"${t}" is not a supported die` };
-  const terms = [makeDieTerm(1, first)];
-  let rest = t.slice(first[0].length);
-  for (;;) {
-    const op = rest.match(/^\s*([+-])/);
-    if (!op) break;
-    const after = rest.slice(op[0].length);
-    const sign = op[1] === '-' ? -1 : 1;
-    const die = after.match(DIE_TERM);
-    if (die) { terms.push(makeDieTerm(sign, die)); rest = after.slice(die[0].length); continue; }
-    const c = after.match(CONSTANT_TERM);
-    if (c) { terms.push({ sign, constant: parseInt(c[1], 10) }); rest = after.slice(c[0].length); continue; }
-    break;
-  }
-  const bad = terms.find(tm => !isValidTerm(tm));
-  if (bad) {
-    return { invalid: `${termsLabel([bad])} can't be rolled (up to ${MAX_DICE_COUNT} dice with up to ${MAX_DIE_SIDES} sides)` };
-  }
-  // Text after the dice is fine when it is a description ("d20 Roll"); an
-  // operator means a modifier this parser does not understand.
-  const tail = rest.trim();
-  const looksLikeModifier =
-    /^[*×\/÷]\s*[\d\[(]/.test(tail) ||             // "* 2", "/ 2" (not a footnote "*")
-    /^x\s*\d/i.test(tail) ||                       // "x 10"
-    /^\.\d/.test(tail) ||                          // "d20 + 1.5" leaves ".5"
-    /^[+-]\s*[\d\[({<]/.test(tail) ||              // "+ 1.5", "+ [Lifestyle Modifier]"
-    /^[+-]\s*[A-Z]{2,4}\b/.test(tail) ||           // "+ STR", "+ PB"
-    /^[+-]\s*\w*(mod|bonus|level|prof)/i.test(tail); // "+ modifier", "+ level"
-  return { terms, ignored: looksLikeModifier ? tail : '' };
+  const parsed = parseDiceExpression(cleanText(text));
+  if (!parsed) return null;
+  if (parsed.error) return { invalid: parsed.error };
+  // Text after the dice is fine when it is a description ("d20 Roll"). Any
+  // arithmetic left over is an expression this roller does not understand, so
+  // it is reported rather than silently changing the odds.
+  const tail = parsed.rest.trim();
+  const footnote = /^\*+$/.test(tail) || /^\*+\s+[^\d\s([]/.test(tail);
+  const unsupported = !footnote && (
+    /^[+\-*×\/÷^%]/.test(tail) ||  // "+ STR", "+ strength", "* 2", "/ 2"
+    /^x\s*\d/i.test(tail) ||        // "x 10"
+    /^\.\d/.test(tail) ||           // "d20 + 1.5" leaves ".5"
+    /^–\s*[\d(\[]/.test(tail)       // en dash before something that isn't a word
+  );
+  return { terms: parsed.terms, ignored: unsupported ? tail : '' };
 }
 
 function termsLabel(terms) {
@@ -222,23 +266,32 @@ function rollTerms(terms) {
   return { total, breakdown };
 }
 
-// Rolls dice written inside a result, e.g. "1d10 minutes" -> "1d10 (7) minutes".
+// Rolls dice written inside a result with the same engine as table headers:
+// "1d10 minutes" -> "1d10 (7) minutes", "d12 + d8 days" -> "d12 + d8 (13) days",
+// "4d6kh3" -> "4d6kh3 (14)". Expressions that can't be rolled stay as written.
 function rollInlineDice(text) {
-  return text.replace(/\b(\d*)d(\d+)(?:\s*([+\-−])\s*(\d+)(?![\dd]))?(?![\w])/gi, (m, n, sides, op, k) => {
-    const count = parseInt(n || '1', 10);
-    const s = parseInt(sides, 10);
-    if (s < 2 || !isValidDie(count, s)) return m;
-    let total = 0;
-    for (let i = 0; i < count; i++) total += randInt(1, s);
-    if (op) total += (op === '+' ? 1 : -1) * parseInt(k, 10);
-    return `${m} (${total})`;
-  });
+  const start = /\b\d*d\d/gi;
+  let out = '';
+  let pos = 0;
+  let m;
+  while ((m = start.exec(text))) {
+    const parsed = parseDiceExpression(text.slice(m.index));
+    if (!parsed || parsed.error || !parsed.consumed) continue;
+    const expr = text.slice(m.index, m.index + parsed.consumed);
+    const { total } = rollTerms(parsed.terms);
+    out += text.slice(pos, m.index) + `${expr} (${total})`;
+    pos = m.index + parsed.consumed;
+    start.lastIndex = pos;
+  }
+  return out + text.slice(pos);
 }
 
 // ─── Inline sub-tables ───────────────────────────────────────────────────────
 
-// "(d6): " or "(roll 1d6) " directly followed by a numbered option list.
-const SUBTABLE_MARKER = /\s*\((?:roll\s+)?(\d*)\s*d(\d+)\)\s*:?\s*(?=\d+(?:\s*[-–]\s*\d+)?\.\s)/i;
+// "(d6): ", "(roll 1d6) " or "(roll 2d6 + 1): " directly followed by a
+// numbered option list. The dice inside the brackets go through the shared
+// dice engine.
+const SUBTABLE_MARKER = /\s*\((?:roll\s+)?(\d*\s*d\s*\d[^()]*)\)\s*:?\s*(?=\d+(?:\s*[-–]\s*\d+)?\.\s)/i;
 const LIST_ITEM = /^\s*(\d+)(?:\s*[-–]\s*(\d+))?\.\s+/;
 const NEXT_ITEM = /;\s*\d+(?:\s*[-–]\s*\d+)?\.\s/;
 
@@ -268,6 +321,7 @@ function parseInlineList(s) {
     }
     const lo = parseInt(m[1], 10);
     const hi = m[2] ? parseInt(m[2], 10) : lo;
+    if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi)) return null;
     items.push({ lo: Math.min(lo, hi), hi: Math.max(lo, hi), cells: [rest.slice(0, textEnd).trim()] });
     pos += advance;
     if (last) break;
@@ -293,22 +347,25 @@ function rollSubTables(text) {
       rest = after;
       continue;
     }
-    const count = parseInt(m[1] || '1', 10);
-    let sides = parseInt(m[2], 10);
-    // A list longer than its die ("roll d6" with 8 options) uses the list size.
-    const listMax = Math.max(...list.items.map(i => i.hi));
-    if (count === 1 && listMax > sides) sides = listMax;
-    if (!isValidDie(count, sides)) {
-      // Not safely rollable: leave this part of the text as written.
+    const parsed = parseDiceExpression(m[1]);
+    if (!parsed || parsed.error || parsed.rest.trim()) {
+      // Not a dice expression the roller can use: leave the text as written.
       out += rest.slice(0, m.index + m[0].length);
       rest = after;
       continue;
     }
-    const terms = [{ sign: 1, count, sides }];
+    let terms = parsed.terms;
+    // A list longer than its single die ("roll d6" with 8 options) uses the
+    // list size instead.
+    const listMax = Math.max(...list.items.map(i => i.hi));
+    const single = terms.length === 1 && terms[0].count === 1 && !terms[0].keep;
+    if (single && listMax > terms[0].sides && isValidDie(1, listMax)) {
+      terms = [{ sign: 1, count: 1, sides: listMax }];
+    }
     const r = rollTerms(terms);
     const pick = lookup(list.items, r.total);
     rolls.push({ label: termsLabel(terms), total: r.total, nearest: pick.nearest });
-    out += `${head}: ${pick.entry.cells[0]}${list.endedWithPeriod ? '.' : ''}`;
+    out += `${head}: ${(pick.entry || NO_ROW).cells[0]}${list.endedWithPeriod ? '.' : ''}`;
     rest = after.slice(list.consumed);
   }
   return { text: out + rest, rolls };
@@ -316,14 +373,25 @@ function rollSubTables(text) {
 
 // ─── Ranges ──────────────────────────────────────────────────────────────────
 
+// Numbers too large to handle exactly become NaN, so they can never be
+// mistaken for an open end ("19+"), which is the only place Infinity is used.
 function parseNumber(s) {
-  if (/^0{2,}$/.test(s)) return Math.pow(10, s.length); // "00" on a d100 means 100
-  return parseInt(s, 10);
+  if (/^0{2,4}$/.test(s)) return Math.pow(10, s.length); // "00" on a d100 means 100
+  const n = parseInt(s, 10);
+  return Number.isSafeInteger(n) ? n : NaN;
 }
 
-// Parses a roll cell: "7", "01–20", "96-00", "19+", "3 or lower", and
-// negative values for dice with a negative modifier: "-1", "-2–0", "-3 to -1".
+// Parses a roll cell (see parseRangeUnchecked); null when a number in it is
+// too large to handle exactly.
 function parseRange(text) {
+  const r = parseRangeUnchecked(text);
+  if (!r || Number.isNaN(r.lo) || Number.isNaN(r.hi)) return null;
+  return r;
+}
+
+// "7", "01–20", "96-00", "19+", "3 or lower", and negative values for dice
+// with a negative modifier: "-1", "-2–0", "-3 to -1".
+function parseRangeUnchecked(text) {
   const t = cleanText(text).replace(/[–—−]/g, '-').replace(/\s+/g, ' ').trim();
   const N = '(-?\\d+)';
   let m;
@@ -372,7 +440,7 @@ function buildTables(header, rows, caption, settings) {
   const ignored = diceCols.filter(d => d.ignored);
   if (ignored.length) {
     const warning = ignored.map(d => `"${d.ignored}" in the ${d.label} header is not supported and was left out of the roll.`).join(' ');
-    for (const t of tables) t.warning = warning;
+    for (const t of tables) t.warning = [warning, t.warning].filter(Boolean).join(' ');
   }
   return tables;
 }
@@ -434,13 +502,14 @@ function buildDiceTables(header, cleanHeader, rows, caption, settings, diceCols)
       const entries = perSegment.flat();
       const resultHeaders = cleanHeader.slice(segments[0].from + 1, segments[0].to);
       const t = makeDiceTable(caption, resultHeaders, diceCols[0], entries);
-      return t ? [t] : [];
+      return t ? [t] : unreadableRolls(caption, cleanHeader, rows, diceCols[0].label);
     }
     return segments.map(seg => {
       const resultHeaders = cleanHeader.slice(seg.from + 1, seg.to);
       const name = [caption, resultHeaders.join(' / ')].filter(Boolean).join(' — ');
-      return makeDiceTable(name, resultHeaders, seg.dice, segmentEntries(rows, seg.from, seg.to));
-    }).filter(Boolean);
+      return makeDiceTable(name, resultHeaders, seg.dice, segmentEntries(rows, seg.from, seg.to))
+        || { name, mode: 'skipped', dieLabel: '', entries: [], reason: `Skipped: the ${seg.dice.label} column has no roll numbers the roller can read.` };
+    });
   }
 
   if (diceCols.length === 1) {
@@ -453,9 +522,7 @@ function buildDiceTables(header, cleanHeader, rows, caption, settings, diceCols)
     }
     const resultHeaders = cleanHeader.filter((_, i) => i !== col);
     const t = makeDiceTable(caption, resultHeaders, diceCols[0], entries);
-    if (t) return [t];
-    // Dice header but unreadable roll column: fall back to a random row.
-    return [makeRowTable(caption, cleanHeader, rows)].filter(Boolean);
+    return t ? [t] : unreadableRolls(caption, cleanHeader, rows, diceCols[0].label);
   }
 
   // No die in the header. A numbered first column still gives the range.
@@ -528,6 +595,15 @@ function segmentEntries(rows, from, to) {
     if (range && cells.some(Boolean)) entries.push({ lo: range.lo, hi: range.hi, cells });
   }
   return entries;
+}
+
+// Dice header but no readable roll numbers: pick a random row instead, and say
+// so, because that changes the odds the table was written for.
+function unreadableRolls(caption, cleanHeader, rows, dieLabel) {
+  const fallback = makeRowTable(caption, cleanHeader, rows);
+  if (!fallback) return [];
+  fallback.warning = `The ${dieLabel} column has no roll numbers the roller can read, so a random row was picked instead.`;
+  return [fallback];
 }
 
 function makeDiceTable(caption, resultHeaders, dice, entries) {
@@ -697,7 +773,9 @@ async function scanLines(rawLines, start, end, settings, resolveEmbed) {
     }
 
     if (settings.followEmbeds && resolveEmbed && line.includes('![[')) {
-      for (const m of line.matchAll(/!\[\[([^\]]+)\]\]/g)) {
+      // `![[Note]]` inside inline code is text, not an embed.
+      const visible = line.replace(/(`+)[^`]*?\1/g, '');
+      for (const m of visible.matchAll(/!\[\[([^\]]+)\]\]/g)) {
         const embedded = await resolveEmbed(m[1]);
         if (embedded && embedded.length) out.push(...embedded);
       }
@@ -709,16 +787,19 @@ async function scanLines(rawLines, start, end, settings, resolveEmbed) {
 // Finds the row whose range holds the roll, or the closest row when the roll
 // falls outside every range (gaps in the table, or modifiers).
 function lookup(entries, total) {
+  if (!entries || !entries.length) return { entry: null, nearest: true };
   const hit = entries.find(e => total >= e.lo && total <= e.hi);
   if (hit) return { entry: hit, nearest: false };
-  let entry = null;
+  let entry = entries[0];
   let best = Infinity;
   for (const e of entries) {
     const d = total < e.lo ? e.lo - total : total - e.hi;
-    if (d < best) { best = d; entry = e; }
+    if (Number.isFinite(d) && d < best) { best = d; entry = e; }
   }
   return { entry, nearest: true };
 }
+
+const NO_ROW = { cells: ['(no row could be picked)'], sub: [] };
 
 function rollTable(table, settings) {
   let total;
@@ -733,7 +814,7 @@ function rollTable(table, settings) {
 
   if (table.mode === 'row') {
     total = randInt(1, table.entries.length);
-    entry = table.entries[total - 1];
+    entry = table.entries[total - 1] || NO_ROW;
     cells = entry.cells;
   } else if (table.mode === 'multi') {
     const totals = [];
@@ -745,7 +826,7 @@ function rollTable(table, settings) {
       nearest = nearest || found.nearest;
       totals.push(r.total);
       if (r.breakdown) breakdowns.push(r.breakdown);
-      texts.push(found.entry.cells.filter(Boolean).join(' — '));
+      texts.push((found.entry || NO_ROW).cells.filter(Boolean).join(' — '));
     }
     total = totals.join(', ');
     breakdown = breakdowns.join('; ');
@@ -755,7 +836,7 @@ function rollTable(table, settings) {
   } else if (table.mode === 'nested') {
     const outer = rollTerms(table.terms);
     const found = lookup(table.entries, outer.total);
-    entry = found.entry;
+    entry = found.entry || NO_ROW;
     nearest = found.nearest;
     cells = entry.cells.slice();
     total = String(outer.total);
@@ -763,7 +844,7 @@ function rollTable(table, settings) {
       const inner = rollTerms(table.innerTerms);
       const sub = lookup(entry.sub, inner.total);
       nearest = nearest || sub.nearest;
-      cells.push(...sub.entry.cells);
+      cells.push(...(sub.entry || NO_ROW).cells);
       total += `, ${inner.total}`;
       breakdown = [outer.breakdown, inner.breakdown].filter(Boolean).join('; ');
     }
@@ -776,7 +857,7 @@ function rollTable(table, settings) {
       total = randInt(table.min, table.max);
     }
     const found = lookup(table.entries, total);
-    entry = found.entry;
+    entry = found.entry || NO_ROW;
     nearest = found.nearest;
     cells = entry.cells;
   }
@@ -1010,8 +1091,18 @@ class AutoRollerPlugin extends Plugin {
 
   async rollFile(file) {
     let tables;
+    const budget = { embeds: 0, limited: false };
     try {
-      tables = await this.collectTables(file);
+      tables = await this.collectTables(file, '', 0, new Set(), budget);
+      if (budget.limited) {
+        tables.push({
+          name: 'Embedded notes',
+          mode: 'skipped',
+          dieLabel: '',
+          entries: [],
+          reason: `Stopped after following ${MAX_EMBEDS_PER_ROLL} embeds; tables in further embeds were not rolled.`
+        });
+      }
     } catch (e) {
       console.error('Auto Roller: failed to read tables', e);
       new Notice('Auto Roller: could not read the tables on this page');
@@ -1027,7 +1118,8 @@ class AutoRollerPlugin extends Plugin {
   // Collects every table on the page (and in embedded notes) in reading order.
   // `ancestors` holds the embeds on the current path only, so a note embedded
   // twice is rolled twice, while an embed that includes itself is stopped.
-  async collectTables(file, subpath = '', depth = 0, ancestors = new Set()) {
+  // `budget` is shared by the whole roll and caps the embeds followed in total.
+  async collectTables(file, subpath = '', depth = 0, ancestors = new Set(), budget = { embeds: 0, limited: false }) {
     const key = `${file.path}#${subpath}`;
     if (ancestors.has(key) || depth > MAX_EMBED_DEPTH) return [];
     const path = new Set(ancestors).add(key);
@@ -1045,7 +1137,9 @@ class AutoRollerPlugin extends Plugin {
       const { path: linkPath, subpath: sub } = parseLinktext(target);
       const dest = linkPath ? this.app.metadataCache.getFirstLinkpathDest(linkPath, file.path) : file;
       if (!dest || dest.extension !== 'md') return [];
-      return this.collectTables(dest, sub || '', depth + 1, path);
+      if (budget.embeds >= MAX_EMBEDS_PER_ROLL) { budget.limited = true; return []; }
+      budget.embeds++;
+      return this.collectTables(dest, sub || '', depth + 1, path, budget);
     };
 
     const tables = await scanLines(lines, range[0], range[1], this.settings, resolveEmbed);
@@ -1185,4 +1279,4 @@ class AutoRollerSettingTab extends PluginSettingTab {
 
 module.exports = AutoRollerPlugin;
 module.exports.default = AutoRollerPlugin;
-module.exports.__internals = { scanLines, buildTables, parseDiceHeader, parseRange, rollTable, rollTerms, rollInlineDice, rollSubTables, randInt, cleanText, splitRow, stripComments, sectionRange };
+module.exports.__internals = { MAX_EMBEDS_PER_ROLL, parseDiceExpression, scanLines, buildTables, parseDiceHeader, parseRange, rollTable, rollTerms, rollInlineDice, rollSubTables, randInt, cleanText, splitRow, stripComments, sectionRange };
