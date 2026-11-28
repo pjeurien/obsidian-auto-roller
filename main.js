@@ -711,11 +711,13 @@ class RollResultsModal extends Modal {
     return includeName ? `${t.name}: ${roll}${r.text}` : `${roll}${r.text}`;
   }
 
-  copy(text, message) {
-    navigator.clipboard.writeText(text).then(
-      () => new Notice(message),
-      () => new Notice('Could not copy to the clipboard')
-    );
+  async copy(text, message) {
+    try {
+      await navigator.clipboard.writeText(text);
+      new Notice(message);
+    } catch (e) {
+      new Notice('Could not copy to the clipboard');
+    }
   }
 }
 
