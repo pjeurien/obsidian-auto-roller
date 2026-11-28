@@ -46,6 +46,13 @@
   -webkit-user-select: text;
 }
 
+/* Keep the popup title quiet so the results get the focus. */
+.auto-roller-modal .modal-title {
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-normal);
+  color: var(--text-muted);
+}
+
 .auto-roller-list {
   display: flex;
   flex-direction: column;
@@ -75,8 +82,9 @@
 }
 
 .auto-roller-item-name {
+  font-size: var(--font-ui-small);
   font-weight: var(--font-semibold);
-  color: var(--text-normal);
+  color: var(--text-muted);
 }
 
 .auto-roller-item-source {
@@ -111,6 +119,7 @@
   margin-top: var(--size-4-1);
   white-space: pre-wrap;
   color: var(--text-normal);
+  font-size: var(--font-ui-medium);
   line-height: var(--line-height-normal);
 }
 
