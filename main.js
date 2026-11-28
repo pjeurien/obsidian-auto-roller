@@ -266,24 +266,28 @@ function rollTerms(terms) {
   return { total, breakdown };
 }
 
-// Rolls dice written inside a result with the same engine as table headers:
-// "1d10 minutes" -> "1d10 (7) minutes", "d12 + d8 days" -> "d12 + d8 (13) days",
-// "4d6kh3" -> "4d6kh3 (14)". Expressions that can't be rolled stay as written.
+// Rolls dice written inside a result with the same engine as table headers and
+// puts the total in their place, like a sub-table: "(2d4 days)" -> "(5 days)",
+// "d12 + d8 days" -> "13 days". Each roll is returned so the popup can show it
+// next to the main roll. Expressions that can't be rolled stay as written.
 function rollInlineDice(text) {
   const start = /\b\d*d\d/gi;
+  const rolls = [];
   let out = '';
   let pos = 0;
   let m;
   while ((m = start.exec(text))) {
     const parsed = parseDiceExpression(text.slice(m.index));
     if (!parsed || parsed.error || !parsed.consumed) continue;
-    const expr = text.slice(m.index, m.index + parsed.consumed);
-    const { total } = rollTerms(parsed.terms);
-    out += text.slice(pos, m.index) + `${expr} (${total})`;
+    const raw = text.slice(m.index, m.index + parsed.consumed);
+    const expr = raw.trimEnd();
+    const { total, breakdown } = rollTerms(parsed.terms);
+    out += text.slice(pos, m.index) + String(total) + raw.slice(expr.length);
+    rolls.push({ label: expr.replace(/\s+/g, ' '), total, breakdown, inline: true });
     pos = m.index + parsed.consumed;
     start.lastIndex = pos;
   }
-  return out + text.slice(pos);
+  return { text: out + text.slice(pos), rolls };
 }
 
 // ─── Inline sub-tables ───────────────────────────────────────────────────────
@@ -293,7 +297,19 @@ function rollInlineDice(text) {
 // dice engine.
 const SUBTABLE_MARKER = /\s*\((?:roll\s+)?(\d*\s*d\s*\d[^()]*)\)\s*:?\s*(?=\d+(?:\s*[-–]\s*\d+)?\.\s)/i;
 const LIST_ITEM = /^\s*(\d+)(?:\s*[-–]\s*(\d+))?\.\s+/;
-const NEXT_ITEM = /;\s*\d+(?:\s*[-–]\s*\d+)?\.\s/;
+const NEXT_ITEM = /([;,])\s*(\d+)(?:\s*[-–]\s*\d+)?\.\s/g;
+
+// Where the next item starts in rest. Items are separated by ";", or by ","
+// when the number continues the list ("7. ulcers, 8. vomiting blood"), so a
+// comma inside an item ("costs 5, 10. Then") is not mistaken for a new item.
+function findNextItem(rest, expected) {
+  NEXT_ITEM.lastIndex = 0;
+  let m;
+  while ((m = NEXT_ITEM.exec(rest))) {
+    if (m[1] === ';' || parseInt(m[2], 10) === expected) return m.index;
+  }
+  return -1;
+}
 
 // Parses "1. brass; 2-3. bronze; 4. gold; 5-6. iron." from the start of s.
 function parseInlineList(s) {
@@ -305,7 +321,7 @@ function parseInlineList(s) {
     if (!m) break;
     pos += m[0].length;
     const rest = s.slice(pos);
-    const next = rest.search(NEXT_ITEM);
+    const next = findNextItem(rest, parseInt(m[2] || m[1], 10) + 1);
     const stop = rest.search(/\.(\s|$)/);
     let textEnd;
     let advance;
@@ -869,7 +885,11 @@ function rollTable(table, settings) {
     text = sub.text;
     subRolls = sub.rolls;
   }
-  if (settings.rollInlineDice) text = rollInlineDice(text);
+  if (settings.rollInlineDice) {
+    const inline = rollInlineDice(text);
+    text = inline.text;
+    subRolls = subRolls.concat(inline.rolls);
+  }
   return { total, breakdown, text, nearest, subRolls };
 }
 
@@ -947,7 +967,8 @@ class RollResultsModal extends Modal {
     if (tip.length) roll.setAttr('aria-label', tip.join(' · '));
     if (r.nearest) roll.addClass('is-nearest');
     for (const sub of r.subRolls) {
-      const chip = head.createSpan({ cls: 'auto-roller-roll is-sub', text: `${sub.label}: ${sub.total}`, attr: { 'aria-label': 'Sub-table roll' } });
+      const label = sub.inline ? ['Dice in result', sub.breakdown].filter(Boolean).join(' · ') : 'Sub-table roll';
+      const chip = head.createSpan({ cls: 'auto-roller-roll is-sub', text: `${sub.label}: ${sub.total}`, attr: { 'aria-label': label } });
       if (sub.nearest) chip.addClass('is-nearest');
     }
 

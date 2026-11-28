@@ -72,7 +72,8 @@ The table name comes from the heading or bold line just above the table, otherwi
 ### Inside results
 
 - **Sub-tables**: `Behind metal doors (d6): 1. brass; 2-3. bronze; 4. gold; 5-6. iron.` is rolled too and becomes `Behind metal doors: bronze.`, with the extra roll shown next to the main one. `(roll d6)`, `(1d6)` and `(roll 2d6 + 1)` work as well. If the list has more options than the die (a d6 with 8 options), the list size is used.
-- **Dice**: dice written in a result are rolled with the same rules as table headers. `2d6 goblins` becomes `2d6 (8) goblins`, `d12 + d8 days` becomes `d12 + d8 (13) days` and `4d6kh3` becomes `4d6kh3 (14)`.
+- **Dice**: dice written in a result are rolled with the same rules as table headers and replaced by the total, with the roll shown next to the main one. `In the next week (2d4 days).` becomes `In the next week (5 days).` with `2d4: 5`, and `d12 + d8 days` becomes `13 days` with `d12 + d8: 13`.
+- Options in a sub-table are separated by semicolons. A comma works too when the next number follows on (`7. ulcers, 8. vomiting blood`).
 
 ### Embeds
 
